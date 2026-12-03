@@ -6,6 +6,13 @@
 // probing (tentatively assign frontier cells, propagate, fix refuted
 // values) -> DFS branching on the most informative probed cell, or on the
 // most balanced cell of the line with the fewest placements.
+// Large dense instances (area > 2500), where that search stalls, first
+// go through belief propagation over the same line automata (weighted
+// counting DP): BP ranks every cell by confidence, the top-ranked cells
+// are assumed as givens tier by tier, and each tier is finished or
+// refuted by an exact propagation DFS, so BP's mistakes cost search
+// budget but never correctness; if BP still fails, the exact engine
+// runs as before.
 //
 // Determinism: no clock, no randomness, no environment input. All search
 // is bounded by work counters (propagate calls) drawn from one shared
@@ -610,7 +617,325 @@ function verify(pz: Puzzle, grid: Int8Array): boolean {
   return true;
 }
 
+// ---------------------------------------------------------------------------
+// Belief propagation over line-automaton factors (weighted counting DP),
+// for the large dense instances where pure search stalls. BP itself is
+// only a heuristic oracle: its per-cell beliefs rank cells by confidence,
+// the top cells are then assumed as givens tier by tier, and each tier is
+// finished (or refuted) by the exact propagation DFS, so a wrong belief
+// costs one tier's node budget, never correctness. Everything is
+// fixed-count arithmetic: no clock, no randomness, no environment input.
+// ---------------------------------------------------------------------------
+
+interface LineTab {
+  S: number;
+  trans: Int16Array;
+  accept: Uint8Array;
+  n: number;
+}
+
+function buildLineTab(blocks: number[], n: number): LineTab {
+  const k = blocks.length;
+  const off = new Int32Array(k + 1);
+  for (let j = 0; j < k; j++) off[j + 1] = off[j]! + blocks[j]! + 1;
+  const S = off[k]! + 1;
+  const id = (j: number, r: number): number => off[j]! + r;
+  const trans = new Int16Array(S * 2).fill(-1);
+  for (let j = 0; j <= k; j++) {
+    const maxR = j === k ? 0 : blocks[j]!;
+    for (let r = 0; r <= maxR; r++) {
+      const s = id(j, r);
+      if (r === 0) trans[s * 2] = id(j, 0);
+      else if (r === blocks[j]) trans[s * 2] = id(j + 1, 0);
+      if (j < k && r < blocks[j]) trans[s * 2 + 1] = id(j, r + 1);
+    }
+  }
+  const accept = new Uint8Array(S);
+  for (let s = 0; s < S; s++) {
+    accept[s] = s === id(k, 0) || (k >= 1 && s === id(k - 1, blocks[k - 1]!)) ? 1 : 0;
+  }
+  return { S, trans, accept, n };
+}
+
+// Weighted forward/backward DP over one line's automaton: returns the
+// factor-to-cell messages (probability the cell is FILLED / EMPTY over
+// the line's completions, weighted by the incoming per-cell weights),
+// or null when the weights give every completion zero mass.
+function lineMessages(
+  tab: LineTab,
+  wF: Float64Array,
+  wE: Float64Array,
+  F: Float64Array,
+  B: Float64Array,
+): { mF: Float64Array; mE: Float64Array } | null {
+  const { S, trans, accept, n } = tab;
+  F.fill(0);
+  B.fill(0);
+  F[0] = 1;
+  for (let i = 0; i < n; i++) {
+    let sum = 0;
+    for (let s = 0; s < S; s++) {
+      const val = F[i * S + s]!;
+      if (val === 0) continue;
+      for (let v = 0; v <= 1; v++) {
+        const t = trans[s * 2 + v]!;
+        if (t < 0) continue;
+        F[(i + 1) * S + t] = F[(i + 1) * S + t]! + val * (v === 1 ? wF[i]! : wE[i]!);
+      }
+    }
+    for (let s = 0; s < S; s++) sum += F[(i + 1) * S + s]!;
+    if (sum === 0) return null;
+    const inv = 1 / sum;
+    for (let s = 0; s < S; s++) F[(i + 1) * S + s] = F[(i + 1) * S + s]! * inv;
+  }
+  for (let s = 0; s < S; s++) B[n * S + s] = accept[s]!;
+  for (let i = n - 1; i >= 0; i--) {
+    let sum = 0;
+    for (let s = 0; s < S; s++) {
+      let acc = 0;
+      for (let v = 0; v <= 1; v++) {
+        const t = trans[s * 2 + v]!;
+        if (t < 0) continue;
+        acc += (v === 1 ? wF[i]! : wE[i]!) * B[(i + 1) * S + t]!;
+      }
+      B[i * S + s] = acc;
+      sum += acc;
+    }
+    if (sum === 0) return null;
+    const inv = 1 / sum;
+    for (let s = 0; s < S; s++) B[i * S + s] = B[i * S + s]! * inv;
+  }
+  const mF = new Float64Array(n);
+  const mE = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    let f = 0;
+    let e = 0;
+    for (let s = 0; s < S; s++) {
+      const fv = F[i * S + s]!;
+      if (fv === 0) continue;
+      const t1 = trans[s * 2 + 1]!;
+      if (t1 >= 0) f += fv * B[(i + 1) * S + t1]!;
+      const t0 = trans[s * 2]!;
+      if (t0 >= 0) e += fv * B[(i + 1) * S + t0]!;
+    }
+    const tot = f + e;
+    if (tot === 0) return null;
+    mF[i] = f / tot;
+    mE[i] = e / tot;
+  }
+  return { mF, mE };
+}
+
+// Exact DFS (propagation + most-constrained-line branching, no probing)
+// from a grid that already carries givens. Node cost is charged to both
+// the shared `budget` and the per-puzzle tier allowance `cap`.
+function dfsExact(
+  pz: Puzzle,
+  grid: Int8Array,
+  seeds: number[] | null,
+  scores: LineScores,
+  budget: Budget,
+  cap: { n: number },
+): Int8Array | null {
+  if (cap.n <= 0 || budget.nodes <= 0) return null;
+  cap.n--;
+  budget.nodes--;
+  const r = propagate(pz, grid, seeds, scores);
+  if (r.contra) return null;
+  if (r.unknowns === 0) return grid;
+  const pb = pickBranch(pz, grid, scores);
+  if (pb.cell < 0) return null;
+  const cx = pb.cell % pz.w;
+  const cy = (pb.cell / pz.w) | 0;
+  const childSeeds = [cy, pz.h + cx];
+  for (const v of [pb.first, -pb.first]) {
+    const child = grid.slice();
+    child[pb.cell] = v;
+    const cs: LineScores = { placements: scores.placements.slice(), unknowns: scores.unknowns.slice() };
+    const out = dfsExact(pz, child, childSeeds, cs, budget, cap);
+    if (out) return out;
+    if (cap.n <= 0 || budget.nodes <= 0) return null;
+  }
+  return null;
+}
+
+const BP_ITERS = 250;
+const BP_TIERS = [1.0, 0.995, 0.99, 0.98, 0.96, 0.93, 0.9, 0.85, 0.8, 0.7];
+
+function solveBP(pz: Puzzle, budget: Budget): Int8Array | null {
+  const { w, h } = pz;
+  const rowTabs = pz.rows.map((r) => buildLineTab(r, w));
+  const colTabs = pz.cols.map((c) => buildLineTab(c, h));
+  let maxS = 0;
+  for (const t of rowTabs) if (t.S > maxS) maxS = t.S;
+  for (const t of colTabs) if (t.S > maxS) maxS = t.S;
+  const maxN = Math.max(w, h);
+  const Fbuf = new Float64Array((maxN + 1) * (maxS + 2));
+  const Bbuf = new Float64Array((maxN + 1) * (maxS + 2));
+  const rowMF = new Float64Array(w * h).fill(0.5);
+  const colMF = new Float64Array(w * h).fill(0.5);
+  const wF = new Float64Array(maxN);
+  const wE = new Float64Array(maxN);
+  // BP sweeps with geometric damping; each sweep is charged 3 pool units
+  // (it runs one weighted DP per line, about a full propagation sweep).
+  for (let it = 0; it < BP_ITERS; it++) {
+    if (budget.nodes < 3) return null;
+    budget.nodes -= 3;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const cf = colMF[y * w + x]!;
+        wF[x] = cf;
+        wE[x] = 1 - cf;
+      }
+      const m = lineMessages(rowTabs[y]!, wF, wE, Fbuf, Bbuf);
+      if (!m) return null;
+      for (let x = 0; x < w; x++) {
+        const old = rowMF[y * w + x]!;
+        const nf = Math.sqrt(m.mF[x]! * old);
+        const ne = Math.sqrt(m.mE[x]! * (1 - old));
+        const nv = nf / (nf + ne);
+        // Clamp away from exact 0/1: a saturated message would zero out
+        // every completion through the opposite value in the crossing
+        // lines and can collapse the whole iteration on hard draws.
+        rowMF[y * w + x] = nv < 1e-6 ? 1e-6 : nv > 1 - 1e-6 ? 1 - 1e-6 : nv;
+      }
+    }
+    for (let x = 0; x < w; x++) {
+      for (let y = 0; y < h; y++) {
+        const rf = rowMF[y * w + x]!;
+        wF[y] = rf;
+        wE[y] = 1 - rf;
+      }
+      const m = lineMessages(colTabs[x]!, wF, wE, Fbuf, Bbuf);
+      if (!m) return null;
+      for (let y = 0; y < h; y++) {
+        const old = colMF[y * w + x]!;
+        const nf = Math.sqrt(m.mF[y]! * old);
+        const ne = Math.sqrt(m.mE[y]! * (1 - old));
+        const nv = nf / (nf + ne);
+        colMF[y * w + x] = nv < 1e-6 ? 1e-6 : nv > 1 - 1e-6 ? 1 - 1e-6 : nv;
+      }
+    }
+  }
+  // Beliefs and the confidence order (most certain first, index order
+  // on ties, so the sequence is identical on every run).
+  const beliefs = new Float64Array(w * h);
+  const order: number[] = [];
+  for (let i = 0; i < w * h; i++) {
+    const a = rowMF[i]!;
+    const b = colMF[i]!;
+    const pf = a * b;
+    const pe = (1 - a) * (1 - b);
+    beliefs[i] = pf / (pf + pe + 1e-300);
+    order.push(i);
+  }
+  order.sort((p, q) => Math.abs(beliefs[q]! - 0.5) - Math.abs(beliefs[p]! - 0.5) || p - q);
+  const cap = { n: 12000 };
+  for (const frac of BP_TIERS) {
+    if (cap.n <= 0 || budget.nodes <= 0) break;
+    const grid = new Int8Array(w * h);
+    const nFix = Math.floor(frac * w * h);
+    for (let k = 0; k < nFix; k++) {
+      const i = order[k]!;
+      grid[i] = beliefs[i]! >= 0.5 ? FILLED : EMPTY;
+    }
+    const scores: LineScores = { placements: new Int32Array(h + w), unknowns: new Int32Array(h + w) };
+    const out = dfsExact(pz, grid, null, scores, budget, cap);
+    if (out && verify(pz, out)) return out;
+  }
+  // Tiered assumption failed: some high-confidence belief is wrong.
+  // Fall back to incremental fixation: commit cells in confidence
+  // order in batches, keeping only batches that stay consistent with
+  // exact propagation; a contradicting batch is bisected until the
+  // offending cells are isolated and left free. The propagated
+  // fixpoint of the accepted fixations is maintained alongside, with
+  // seeded (incremental) propagation for each check. Checks are
+  // capped and charged like BP sweeps.
+  const committedFix = new Int8Array(w * h);
+  let committedProp = new Int8Array(w * h);
+  let checks = 0;
+  const checkBatch = (cells: number[]): Int8Array | null => {
+    if (checks >= 350 || budget.nodes < 3) return null;
+    checks++;
+    budget.nodes -= 3;
+    const g = committedProp.slice();
+    const seedSet = new Set<number>();
+    for (const i of cells) {
+      g[i] = beliefs[i]! >= 0.5 ? FILLED : EMPTY;
+      seedSet.add((i / w) | 0);
+      seedSet.add(h + (i % w));
+    }
+    const sc: LineScores = { placements: new Int32Array(h + w), unknowns: new Int32Array(h + w) };
+    const r = propagate(pz, g, [...seedSet], sc);
+    return r.contra ? null : g;
+  };
+  const addBatch = (cells: number[]): void => {
+    if (checks >= 350 || budget.nodes < 3) return;
+    const g = checkBatch(cells);
+    if (g) {
+      committedProp = g;
+      for (const i of cells) committedFix[i] = beliefs[i]! >= 0.5 ? FILLED : EMPTY;
+      return;
+    }
+    if (cells.length === 1) return;
+    const mid = cells.length >> 1;
+    addBatch(cells.slice(0, mid));
+    addBatch(cells.slice(mid));
+  };
+  const BATCH = 128;
+  for (let s = 0; s < order.length; s += BATCH) addBatch(order.slice(s, s + BATCH));
+  {
+    const sc: LineScores = { placements: new Int32Array(h + w), unknowns: new Int32Array(h + w) };
+    const out = dfsExact(pz, committedProp, null, sc, budget, cap);
+    if (out && verify(pz, out)) return out;
+  }
+  // Some accepted fixation may be wrong in a way propagation cannot
+  // see: drop the least-confident 15% of fixations and retry once.
+  if (cap.n > 0 && budget.nodes > 0) {
+    const fixedCells = order.filter((i) => committedFix[i] !== UNKNOWN);
+    const keep = new Set(fixedCells.slice(0, Math.floor(fixedCells.length * 0.85)));
+    const g = new Int8Array(w * h);
+    for (let i = 0; i < w * h; i++) if (committedFix[i] !== UNKNOWN && keep.has(i)) g[i] = committedFix[i]!;
+    const sc: LineScores = { placements: new Int32Array(h + w), unknowns: new Int32Array(h + w) };
+    const r = propagate(pz, g, null, sc);
+    if (!r.contra) {
+      const sc2: LineScores = { placements: new Int32Array(h + w), unknowns: new Int32Array(h + w) };
+      const out = dfsExact(pz, g, null, sc2, budget, cap);
+      if (out && verify(pz, out)) return out;
+    }
+  }
+  return null;
+}
+
 function solvePuzzle(pz: Puzzle, budget: Budget): SolveResult {
+  const area = pz.w * pz.h;
+  // Medium and large dense instances: belief propagation first (exact
+  // finishing search included). The exact engine is the fallback, with
+  // a bounded sub-budget on the big instances (where it has never
+  // finished one) so a hopeless instance cannot drain the shared pool
+  // before the later instances get their share.
+  if (area > 1500) {
+    const bpOut = solveBP(pz, budget);
+    if (bpOut) return { solved: true, grid: bpOut };
+    const before = budget.nodes;
+    budget.nodes = Math.min(before, area > 2500 ? 4000 : 12000);
+    const res = exactEngine(pz, budget);
+    const used = Math.min(before, area > 2500 ? 4000 : 12000) - budget.nodes;
+    budget.nodes = before - used;
+    return res;
+  }
+  const res = exactEngine(pz, budget);
+  if (res.solved) return res;
+  // Small instances the exact engine could not finish either: give
+  // the BP pipeline a chance with whatever budget is left.
+  if (budget.nodes > 1000) {
+    const bpOut = solveBP(pz, budget);
+    if (bpOut) return { solved: true, grid: bpOut };
+  }
+  return res;
+}
+
+function exactEngine(pz: Puzzle, budget: Budget): SolveResult {
   const grid = new Int8Array(pz.w * pz.h);
   const best = { grid: new Int8Array(pz.w * pz.h), known: -1 };
   const scores: LineScores = { placements: new Int32Array(pz.h + pz.w), unknowns: new Int32Array(pz.h + pz.w) };
